@@ -31,6 +31,9 @@ type FrankfurterRateRow = {
 const CACHE_KEY = "remainingValueRatesCacheV1";
 const CACHE_TTL_MS = 60 * 60 * 1000;
 const API_BASE = "https://api.frankfurter.dev/v2/rates";
+// Same ECB reference rates in Frankfurter's v1 `latest` shape, only used when the request above fails.
+const FALLBACK_API = "https://allratestoday.com/api/compat/frankfurter/latest";
+const FALLBACK_TIMEOUT_MS = 10_000;
 const PROVIDER = "frankfurter" as const;
 const BASE_CURRENCY = "EUR";
 
@@ -131,6 +134,45 @@ async function fetchRates(quotes: string[]): Promise<CachedRates> {
   };
 }
 
+async function fetchFallbackRates(quotes: string[]): Promise<CachedRates> {
+  const url = new URL(FALLBACK_API);
+  url.searchParams.set("base", BASE_CURRENCY);
+  url.searchParams.set("symbols", quotes.filter((quote) => quote !== BASE_CURRENCY).join(","));
+
+  const response = await fetch(url.toString(), {
+    cache: "no-store",
+    signal: AbortSignal.timeout(FALLBACK_TIMEOUT_MS),
+  });
+
+  if (!response.ok) {
+    throw new Error(`exchange rates fallback ${response.status}`);
+  }
+
+  const body = (await response.json()) as { base?: string; rates?: Record<string, unknown> };
+  const rates: RateMap = {
+    [BASE_CURRENCY]: 1,
+  };
+
+  if (body.base === BASE_CURRENCY && body.rates) {
+    for (const [quote, rate] of Object.entries(body.rates)) {
+      if (typeof rate === "number" && Number.isFinite(rate)) {
+        rates[quote] = rate;
+      }
+    }
+  }
+
+  if (Object.keys(rates).length < 2) {
+    throw new Error("exchange rates fallback returned no rates");
+  }
+
+  return {
+    fetchedAt: new Date().toISOString(),
+    base: BASE_CURRENCY,
+    rates,
+    provider: PROVIDER,
+  };
+}
+
 export async function loadRates({
   displayCurrency,
   sourceCurrencies,
@@ -154,7 +196,7 @@ export async function loadRates({
   }
 
   try {
-    const fresh = await fetchRates(requestedCurrencies);
+    const fresh = await fetchRates(requestedCurrencies).catch(() => fetchFallbackRates(requestedCurrencies));
     writeRatesCache(fresh);
 
     return {
